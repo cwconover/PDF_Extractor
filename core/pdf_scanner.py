@@ -12,6 +12,7 @@ from core.bom_detector import (
     remove_duplicate_rows,
     score_table,
 )
+from core.ocr_processor import OCRProcessor
 from models.bom_table import BOMTable
 
 
@@ -19,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 
 class PDFScanner:
+    def __init__(self, use_ocr_fallback: bool = True):
+        self.use_ocr_fallback = use_ocr_fallback
+        self.ocr_processor = OCRProcessor() if use_ocr_fallback else None
+
     def scan_pdf(self, pdf_file: str, progress_callback=None) -> list[BOMTable]:
         candidates: list[BOMTable] = []
         
@@ -52,6 +57,16 @@ class PDFScanner:
             progress_callback(90, "Scoring and ranking tables...")
         results = sorted(candidates, key=lambda table: table.score, reverse=True)
         self._log_score_summary(results)
+        
+        # Stage 6: OCR fallback for scanned PDFs (if no tables found and OCR enabled)
+        if self.use_ocr_fallback and self.ocr_processor and not results:
+            if progress_callback:
+                progress_callback(95, "No tables found. Trying OCR for scanned PDF...")
+            logger.info("No tables found, attempting OCR fallback...")
+            ocr_results = self._try_ocr_extraction(pdf_file, progress_callback)
+            if ocr_results:
+                results = ocr_results
+        
         return results
 
     def _try_camelot(self, pdf_file: str, flavor: str) -> list[BOMTable]:
@@ -349,3 +364,97 @@ class PDFScanner:
                 table.score,
                 "\n    ".join(table.signals or ["No strong signals"]),
             )
+
+    def _try_ocr_extraction(
+        self, pdf_file: str, progress_callback=None
+    ) -> list[BOMTable]:
+        """
+        Attempt to extract tables using OCR as a fallback for scanned PDFs.
+        
+        This method processes the PDF with Tesseract OCR and attempts to
+        parse the extracted text as tabular data.
+        """
+        if not self.ocr_processor or not self.ocr_processor.is_available():
+            logger.warning("OCR processor not available")
+            return []
+
+        ocr_text_by_page = self.ocr_processor.process_pdf(
+            pdf_file, progress_callback
+        )
+        
+        if not ocr_text_by_page:
+            return []
+
+        results: list[BOMTable] = []
+        
+        for page_num, text in ocr_text_by_page.items():
+            if not text.strip():
+                continue
+                
+            # Try to parse the OCR text as a table
+            df = self._parse_ocr_text_to_table(text)
+            if df is not None and not df.empty:
+                score, signals = score_table(
+                    df,
+                    bbox=None,
+                    title_text="",
+                    grid_detected=False,
+                    continuation=False,
+                )
+                results.append(
+                    BOMTable(
+                        title=f"OCR Table (Page {page_num})",
+                        page_number=page_num,
+                        score=score,
+                        dataframe=df,
+                        bbox=None,
+                        signals=signals,
+                        bbox_origin="top-left",
+                        continuation=False,
+                    )
+                )
+        
+        return results
+
+    def _parse_ocr_text_to_table(self, text: str) -> pd.DataFrame | None:
+        """
+        Parse OCR-extracted text into a tabular DataFrame.
+        
+        This is a basic implementation that looks for table-like structures
+        in the OCR text. It can be enhanced based on specific PDF formats.
+        """
+        if not text.strip():
+            return None
+
+        lines = text.strip().split("\n")
+        if len(lines) < 2:
+            return None
+
+        # Try to detect table structure by finding lines with similar delimiter patterns
+        # For now, use a simple approach: look for lines with multiple spaces/tabs
+        parsed_rows = []
+        
+        for line in lines:
+            # Split on multiple spaces or tabs (common in table-formatted text)
+            parts = [p.strip() for p in line.split() if p.strip()]
+            if len(parts) >= 2:
+                parsed_rows.append(parts)
+
+        if len(parsed_rows) < 2:
+            return None
+
+        # Assume first row is header
+        headers = parsed_rows[0]
+        data = parsed_rows[1:]
+
+        # Normalize column count
+        max_cols = max(len(headers), max(len(row) for row in data))
+        headers = headers + [""] * (max_cols - len(headers))
+        data = [row + [""] * (max_cols - len(row)) for row in data]
+
+        df = pd.DataFrame(data, columns=headers)
+        df = normalize_headers(df)
+        df = df.dropna(how="all")
+        df = df.loc[:, df.columns.astype(str).str.strip() != ""]
+
+        return df if len(df.columns) >= 2 and len(df) >= 1 else None

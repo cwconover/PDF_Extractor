@@ -6,6 +6,7 @@ import pandas as pd
 import pymupdf as fitz  # PyMuPDF (fitz is the common alias)
 from core.pdf_scanner import PDFScanner
 from core.excel_exporter import ExcelExporter
+from core.ocr_processor import OCRProcessor
 from PIL import Image, ImageTk
 
 # Reduce pdfminer debug logging
@@ -28,15 +29,18 @@ class GuiLogHandler(logging.Handler):
 class MainWindow(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title('RTX PDF Parts List Extractor')
+        self.title('PDF Parts List Extractor')
         self.geometry('1920x1080')  # 20% larger than default
-        self.scanner=PDFScanner()
+        self.scanner=PDFScanner(use_ocr_fallback=False)
         self.exporter=ExcelExporter()
         self.tables=[]
         self.selected_table_idx = 0
         self.table_vars = []  # Store BooleanVars for tables
         self.column_vars = {}  # Store BooleanVars for columns
         self.current_pdf_path = None
+        
+        # OCR status
+        self.ocr_available = self._check_ocr_availability()
         
         # Setup logging to GUI
         self.setup_logging()
@@ -46,6 +50,20 @@ class MainWindow(ctk.CTk):
         button_frame.pack(pady=10, padx=10, fill='x')
         ctk.CTkButton(button_frame, text='Scan PDF', command=self.scan_pdf).pack(side='left', padx=5)
         ctk.CTkButton(button_frame, text='Export', command=self.export, fg_color="green").pack(side='left', padx=5)
+        
+        # OCR toggle checkbox
+        self.ocr_var = ctk.BooleanVar(value=False)
+        self.ocr_checkbox = ctk.CTkCheckBox(
+            button_frame, 
+            text='Enable OCR Fallback', 
+            variable=self.ocr_var,
+            state='disabled'
+        )
+        self.ocr_checkbox.pack(side='left', padx=10)
+        if not self.ocr_available:
+            self.ocr_checkbox.configure(text='Enable OCR Fallback (Not Available)')
+        else:
+            self.ocr_checkbox.configure(text='Enable OCR Fallback (Scanned PDFs)')
         
         # Status bar (centered)
         self.status_label = ctk.CTkLabel(self, text="Ready", text_color="gray")
@@ -168,6 +186,14 @@ class MainWindow(ctk.CTk):
         logging.getLogger().addHandler(handler)
         logging.getLogger().propagate = False
         
+    def _check_ocr_availability(self) -> bool:
+        """Check if Tesseract OCR is available."""
+        try:
+            ocr = OCRProcessor()
+            return ocr.is_available()
+        except Exception:
+            return False
+        
     def log(self, msg):
         self.debug_box.insert('end', msg + '\n')
         self.debug_box.see('end')
@@ -176,6 +202,17 @@ class MainWindow(ctk.CTk):
         f=filedialog.askopenfilename(filetypes=[('PDF Files','*.pdf')])
         if not f:return
         self.current_pdf_path = f  # Store for page preview
+        
+        # Update scanner OCR setting based on checkbox
+        use_ocr = self.ocr_var.get() if self.ocr_available else False
+        self.scanner = PDFScanner(use_ocr_fallback=use_ocr)
+        
+        # Log OCR status
+        if use_ocr:
+            self.log("OCR fallback: ENABLED (scanned PDFs supported)")
+        else:
+            self.log("OCR fallback: DISABLED")
+        
         self.status_label.configure(text="Scanning...")
         self.progress_bar.pack()  # Show progress bar
         self.progress_bar.set(0)
@@ -222,7 +259,9 @@ class MainWindow(ctk.CTk):
         
         if self.tables:
             self.update_idletasks()
-            self.on_table_checkbox_change(0)
+            # Auto-select the highest-scoring table
+            best_idx = max(range(len(self.tables)), key=lambda i: self.tables[i].score)
+            self.on_table_checkbox_change(best_idx)
             self.update_idletasks()
             self.update_page_preview()
             self.progress_label.configure(text="")

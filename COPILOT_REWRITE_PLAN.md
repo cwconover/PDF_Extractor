@@ -1,8 +1,8 @@
-# RTX PDF PARTS LIST EXTRACTOR REWRITE
+# PDF PARTS LIST EXTRACTOR REWRITE
 
 ## Objective
 
-Refactor this application away from a generic BOM extractor and optimize it for RTX-style engineering drawings.
+Refactor this application away from a generic BOM extractor and optimize it for engineering drawings.
 
 The current application works but extraction accuracy is poor.
 
@@ -22,7 +22,7 @@ Scanned image support is NOT required.
 
 # Design Assumptions
 
-90% of target drawings follow RTX-style layouts and contain features such as:
+90% of target drawings follow engineering-style layouts and contain features such as:
 
 PARTS LIST
 
@@ -224,7 +224,7 @@ Award score bonuses accordingly.
 
 ---
 
-# RTX HEADER NORMALIZATION
+# HEADER NORMALIZATION
 
 Create normalization mapping:
 
@@ -534,4 +534,4 @@ NO IMAGE UPLOAD
 
 PDF ONLY
 
-Optimized for RTX engineering drawing Parts Lists.
+Optimized for engineering drawing Parts Lists.

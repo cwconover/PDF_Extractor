@@ -1,4 +1,4 @@
-# Copilot Instructions: RTX PDF Parts List Extractor
+# Copilot Instructions: PDF Parts List Extractor
 
 ## Source of truth
 
@@ -8,7 +8,7 @@
 
 ## Rewrite objectives
 
-- Refactor this application for RTX-style engineering drawing parts lists. Scanned-image support is not required.
+- Refactor this application for engineering-style drawing parts lists. Scanned-image support is not required.
 - The output is a PDF-only, vector-table extraction workflow. Do not retain OCR, OCR fallbacks, image upload, or image parsing.
 - Target the following text and layout features: `PARTS LIST`, `FIND NO`, `PART NUMBER`, `PART OR IDENTIFYING NUMBER`, `DESCRIPTION`, `NOMENCLATURE OR DESCRIPTION`, `QTY`, `MATERIAL INFORMATION`, `NOTES`, and grid structure.
 - A table is not invalid merely because it has too few generic BOM keywords. Score every candidate and automatically select the highest-scoring candidate.
@@ -71,7 +71,7 @@ Score table content, normalized headers, text immediately above the table, and t
 
 ## Header normalization
 
-Implement and use the RTX `HEADER_MAP` from `COPILOT_REWRITE_PLAN.md`:
+Implement and use the `HEADER_MAP` from `COPILOT_REWRITE_PLAN.md`:
 
 - `PART OR IDENTIFYING NUMBER` -> `PART NUMBER`
 - `NOMENCLATURE OR DESCRIPTION` -> `DESCRIPTION`
