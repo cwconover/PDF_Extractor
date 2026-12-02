@@ -6,8 +6,6 @@ import pandas as pd
 import pymupdf as fitz  # PyMuPDF (fitz is the common alias)
 from core.pdf_scanner import PDFScanner
 from core.excel_exporter import ExcelExporter
-from core.bom_detector import score_table
-from models.bom_table import BOMTable
 from PIL import Image, ImageTk
 
 # Reduce pdfminer debug logging
@@ -30,7 +28,7 @@ class GuiLogHandler(logging.Handler):
 class MainWindow(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title('Generic PDF BOM Extractor')
+        self.title('RTX PDF Parts List Extractor')
         self.geometry('1920x1080')  # 20% larger than default
         self.scanner=PDFScanner()
         self.exporter=ExcelExporter()
@@ -39,7 +37,6 @@ class MainWindow(ctk.CTk):
         self.table_vars = []  # Store BooleanVars for tables
         self.column_vars = {}  # Store BooleanVars for columns
         self.current_pdf_path = None
-        self.current_image_path = None  # For uploaded images
         
         # Setup logging to GUI
         self.setup_logging()
@@ -48,7 +45,6 @@ class MainWindow(ctk.CTk):
         button_frame = ctk.CTkFrame(self)
         button_frame.pack(pady=10, padx=10, fill='x')
         ctk.CTkButton(button_frame, text='Scan PDF', command=self.scan_pdf).pack(side='left', padx=5)
-        ctk.CTkButton(button_frame, text='Upload Image', command=self.upload_image).pack(side='left', padx=5)
         ctk.CTkButton(button_frame, text='Export', command=self.export, fg_color="green").pack(side='left', padx=5)
         
         # Status bar
@@ -105,7 +101,13 @@ class MainWindow(ctk.CTk):
         page_preview_frame = ctk.CTkFrame(right_paned)
         right_paned.add(page_preview_frame)
         
-        ctk.CTkLabel(page_preview_frame, text="Scanned Area:", font=ctk.CTkFont(weight="bold")).pack(anchor='w', padx=5, pady=2)
+        ctk.CTkLabel(page_preview_frame, text="PDF Preview:", font=ctk.CTkFont(weight="bold")).pack(anchor='w', padx=5, pady=2)
+        self.table_info_label = ctk.CTkLabel(
+            left_panel,
+            text="Page: -\nRows: -\nColumns: -\nScore: -",
+            justify="left",
+        )
+        self.table_info_label.pack(anchor='w', padx=5, pady=8)
         
         # Store reference for dimension calculation
         self.page_preview_canvas = page_preview_frame
@@ -148,7 +150,7 @@ class MainWindow(ctk.CTk):
     def setup_logging(self):
         """Redirect Python logging to GUI debug box"""
         handler = GuiLogHandler(self.log)
-        handler.setLevel(logging.WARNING)
+        handler.setLevel(logging.INFO)
         logging.getLogger().addHandler(handler)
         logging.getLogger().propagate = False
         
@@ -161,7 +163,7 @@ class MainWindow(ctk.CTk):
         if not f:return
         self.current_pdf_path = f  # Store for page preview
         self.status_label.configure(text="Scanning...")
-        self.progress_label.configure(text="Trying PDFPlumber...")
+        self.progress_label.configure(text="Scanning PDF...")
         self.update_idletasks()
         
         def do_scan():
@@ -176,115 +178,6 @@ class MainWindow(ctk.CTk):
         
         threading.Thread(target=do_scan, daemon=True).start()
     
-    def upload_image(self):
-        """Upload an image (screenshot) for manual table selection"""
-        from tkinter import filedialog
-        f = filedialog.askopenfilename(filetypes=[
-            ('Image Files', '*.png *.jpg *.jpeg *.bmp *.tiff'),
-            ('PNG Files', '*.png'),
-            ('JPEG Files', '*.jpg *.jpeg')
-        ])
-        if not f:
-            return
-        
-        self.current_image_path = f
-        self.status_label.configure(text="Processing image...")
-        self.progress_label.configure(text="Running OCR...")
-        self.update_idletasks()
-        
-        def do_ocr():
-            try:
-                import pytesseract
-                from PIL import Image
-                
-                img = Image.open(f)
-                text = pytesseract.image_to_string(img)
-                
-                self.after(0, lambda: self.on_image_processed(text))
-            except Exception as e:
-                self.after(0, lambda: self.status_label.configure(text=f"Error: {e}"))
-                self.after(0, lambda: self.log(f"OCR error: {e}"))
-                self.after(0, lambda: self.progress_label.configure(text=""))
-        
-        threading.Thread(target=do_ocr, daemon=True).start()
-    
-    def on_image_processed(self, text):
-        """Process OCR text from uploaded image"""
-        from core.bom_detector import BOM_KEYWORDS, is_valid_column
-        from models.bom_table import BOMTable
-        from core.pdf_scanner import score_table
-        
-        lines = [l.strip() for l in text.split('\n') if l.strip()]
-        if len(lines) < 2:
-            self.status_label.configure(text="No text found in image")
-            self.progress_label.configure(text="")
-            return
-        
-        # Find header line
-        best_header_idx = 0
-        best_keyword_count = 0
-        
-        for line_idx, line in enumerate(lines):
-            keyword_count = 0
-            words = line.split()
-            for word in words:
-                word_upper = word.upper()
-                for kw in BOM_KEYWORDS:
-                    if kw in word_upper:
-                        keyword_count += 1
-            if keyword_count > best_keyword_count:
-                best_keyword_count = keyword_count
-                best_header_idx = line_idx
-        
-        if best_keyword_count < 3:
-            self.status_label.configure(text="No valid BOM table found")
-            self.progress_label.configure(text="")
-            return
-        
-        headers = lines[best_header_idx].split()
-        if len(headers) < 2:
-            self.status_label.configure(text="Could not parse table columns")
-            self.progress_label.configure(text="")
-            return
-        
-        valid_header_indices = [i for i, h in enumerate(headers) if is_valid_column(h)]
-        if len(valid_header_indices) < 2:
-            self.status_label.configure(text="No valid BOM columns found")
-            self.progress_label.configure(text="")
-            return
-        
-        headers = [headers[i] for i in valid_header_indices]
-        
-        data = []
-        for line_idx, line in enumerate(lines):
-            if line_idx == best_header_idx:
-                continue
-            parts = line.split()
-            if len(parts) >= len(headers):
-                filtered_parts = [parts[i] if i < len(parts) else '' for i in valid_header_indices]
-                if len(filtered_parts) == len(headers):
-                    data.append(filtered_parts)
-        
-        if best_header_idx == len(lines) - 1:
-            data = data[::-1]
-        
-        if len(data) < 1:
-            self.status_label.configure(text="No data rows found")
-            self.progress_label.configure(text="")
-            return
-        
-        import pandas as pd
-        df = pd.DataFrame(data, columns=headers)
-        score = score_table(df)
-        
-        self.tables = [BOMTable("Uploaded Image Table", 1, score, df)]
-        self.current_pdf_path = None  # Clear PDF path
-        
-        self.on_scan_complete(self.tables)
-        self.log(f"Processed image: {len(df)} rows, score={score}")
-        self.status_label.configure(text="Image processed successfully")
-        self.progress_label.configure(text="")
-    
     def on_scan_complete(self, tables):
         self.tables = tables
         self.status_label.configure(text=f"Found {len(self.tables)} tables")
@@ -298,11 +191,7 @@ class MainWindow(ctk.CTk):
         for i, t in enumerate(self.tables):
             var = ctk.BooleanVar(value=(i == 0))
             self.table_vars.append(var)
-            # Handle both PDF tables (with page_number) and image tables
-            if hasattr(t, 'page_number') and t.page_number:
-                text = f"{t.title} (Page {t.page_number}, Score: {t.score:.1f})"
-            else:
-                text = f"{t.title} (Image, Score: {t.score:.1f})"
+            text = f"{t.title} (Page {t.page_number}, Score: {t.score:.1f})"
             cb = ctk.CTkCheckBox(
                 self.table_frame, 
                 text=text,
@@ -360,6 +249,14 @@ class MainWindow(ctk.CTk):
         
         # Log preview info
         self.log(f"Preview: {len(table.dataframe)} rows, {len(cols)} columns")
+        self.table_info_label.configure(
+            text=(
+                f"Page: {table.page_number}\n"
+                f"Rows: {len(table.dataframe)}\n"
+                f"Columns: {len(table.dataframe.columns)}\n"
+                f"Score: {table.score:.1f}"
+            )
+        )
         
         # Update page preview
         self.update_page_preview()
@@ -370,21 +267,19 @@ class MainWindow(ctk.CTk):
         table = self.tables[idx]
         
         try:
-            # Handle PDF source
-            if self.current_pdf_path:
-                doc = fitz.open(self.current_pdf_path)
-                page_num = table.page_number - 1
-                
-                if 0 <= page_num < len(doc):
-                    page = doc[page_num]
-                    pix = page.get_pixmap(dpi=150)
-                    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                doc.close()
-            # Handle image source
-            elif self.current_image_path:
-                img = Image.open(self.current_image_path)
-            else:
+            if not self.current_pdf_path:
                 return
+            doc = fitz.open(self.current_pdf_path)
+            page_num = table.page_number - 1
+            if not 0 <= page_num < len(doc):
+                doc.close()
+                return
+            page = doc[page_num]
+            pix = page.get_pixmap(dpi=150)
+            page_width_points = float(page.rect.width)
+            page_height_points = float(page.rect.height)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            doc.close()
             
             self.page_img = img
             
@@ -395,14 +290,12 @@ class MainWindow(ctk.CTk):
             canvas_width = self.page_preview_canvas.winfo_width() if hasattr(self, 'page_preview_canvas') else 600
             canvas_height = self.page_preview_canvas.winfo_height() if hasattr(self, 'page_preview_canvas') else 200
             
-            # Account for header label and padding
-            header_height = 30  # Approximate height for "Scanned Area:" label
+            header_height = 30
             canvas_height = max(canvas_height - header_height - 20, 100)
             
             if canvas_width < 100:
                 canvas_width = 600
             
-            # Calculate zoom to fill the area
             zoom = max(canvas_width / img.width, canvas_height / img.height)
             new_width = int(img.width * zoom)
             new_height = int(img.height * zoom)
@@ -413,25 +306,44 @@ class MainWindow(ctk.CTk):
             self.canvas.config(scrollregion=(0, 0, new_width, new_height))
             self.canvas.create_image(new_width//2, new_height//2, anchor='center', image=self.tk_img)
             
-            # Draw highlight if bbox available (only for PDF tables)
-            if self.current_pdf_path:
-                bbox = getattr(table, 'bbox', None)
-                if bbox and len(bbox) == 4:
-                    scale = 150 / 72 * zoom
-                    x1 = float(bbox[0]) * scale
-                    y1 = float(bbox[1]) * scale
-                    x2 = float(bbox[2]) * scale
-                    y2 = float(bbox[3]) * scale
-                    
-                    # Clamp coordinates
-                    x1 = max(0, min(x1, new_width))
-                    y1 = max(0, min(y1, new_height))
-                    x2 = max(0, min(x2, new_width))
-                    y2 = max(0, min(y2, new_height))
-                    
-                    # Draw highlight
-                    self.canvas.create_rectangle(x1, y1, x2, y2, outline='lime', width=5)
-                    self.canvas.create_rectangle(x1, y1, x2, y2, outline='red', width=2)
+            bbox = getattr(table, "bbox", None)
+            if bbox and len(bbox) == 4:
+                x1, y1, x2, y2 = (float(value) for value in bbox)
+                scale_x = new_width / page_width_points
+                scale_y = new_height / page_height_points
+
+                if getattr(table, "bbox_origin", "top-left") == "bottom-left":
+                    py1 = page_height_points - max(y1, y2)
+                    py2 = page_height_points - min(y1, y2)
+                else:
+                    py1 = y1
+                    py2 = y2
+
+                rx1 = max(0, min(new_width, min(x1, x2) * scale_x))
+                rx2 = max(0, min(new_width, max(x1, x2) * scale_x))
+                ry1 = max(0, min(new_height, min(py1, py2) * scale_y))
+                ry2 = max(0, min(new_height, max(py1, py2) * scale_y))
+
+                self.canvas.create_rectangle(
+                    rx1, ry1, rx2, ry2,
+                    outline="red",
+                    width=4,
+                    fill="#ff0000",
+                    stipple="gray25",
+                )
+                label_y = max(0, ry1 - 22)
+                self.canvas.create_rectangle(
+                    rx1, label_y, rx1 + 190, label_y + 22,
+                    fill="red",
+                    outline="red",
+                )
+                self.canvas.create_text(
+                    rx1 + 95,
+                    label_y + 11,
+                    text="PARTS LIST DETECTED",
+                    fill="white",
+                    font=("Arial", 10, "bold"),
+                )
         except Exception as ex:
             self.log(f"Page preview error: {ex}")
     
@@ -442,7 +354,7 @@ class MainWindow(ctk.CTk):
     
     def export(self):
         if not self.tables:
-            messagebox.showwarning("No Table", "Please scan a PDF or upload an image first.")
+            messagebox.showwarning("No Table", "Please scan a PDF first.")
             return
         
         # Find selected table

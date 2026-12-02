@@ -1,452 +1,302 @@
-import camelot
-import pdfplumber
 import logging
-import pandas as pd
-import pymupdf as fitz
-import pytesseract
-from PIL import Image
-from models.bom_table import BOMTable
-from core.bom_detector import score_table, is_valid_column, validate_column_data
+from typing import Iterable
 
-# Set logging level to WARNING
-logging.basicConfig(level=logging.WARNING)
+import camelot
+import pandas as pd
+import pdfplumber
+
+from core.bom_detector import (
+    PARTS_LIST_TITLES,
+    continuation_layout,
+    normalize_headers,
+    remove_duplicate_rows,
+    score_table,
+)
+from models.bom_table import BOMTable
+
+
 logger = logging.getLogger(__name__)
 
-# Reduce pdfminer debug logging
-logging.getLogger('pdfminer').setLevel(logging.ERROR)
-logging.getLogger('pdfminer.psparser').setLevel(logging.ERROR)
-logging.getLogger('pdfminer.pdfinterp').setLevel(logging.ERROR)
-logging.getLogger('pdfminer.pdfdocument').setLevel(logging.ERROR)
-
-# Minimum score threshold for a table to be considered a valid BOM table
-MIN_BOM_SCORE = 50
 
 class PDFScanner:
-    def scan_pdf(self,pdf_file):
-        results=[]
-        
-        # NEW: Try targeted Parts List detection first
-        parts_list_tables = self._find_parts_list_grids(pdf_file)
-        if parts_list_tables:
-            results = parts_list_tables
-            logger.info(f"Found {len(results)} Parts List tables")
-        
-        # Fallback: Try pdfplumber for other tables
-        if not results:
-            pdfplumber_tables = self._try_pdfplumber(pdf_file)
-            results = pdfplumber_tables
-        
-        # Also try camelot for comparison
-        camelot_tables = self._try_camelot(pdf_file)
-        if camelot_tables and not results:
-            results = camelot_tables
-        
-        # Method 3: Try OCR if still nothing found
-        if not results or max(t.score for t in results) < MIN_BOM_SCORE:
-            ocr_tables = self._try_ocr(pdf_file)
-            if ocr_tables:
-                results = [t for t in ocr_tables if t.score >= MIN_BOM_SCORE]
-        
-        # Filter out low-scoring tables
-        results = [t for t in results if t.score >= MIN_BOM_SCORE]
-        
-        logger.info(f"Returning {len(results)} tables after filtering")
-        return sorted(results, key=lambda x: x.score, reverse=True)
-    
-    def _find_parts_list_grids(self, pdf_file):
-        """Find tables specifically labeled as 'Parts List'"""
-        results = []
-        try:
-            with pdfplumber.open(pdf_file) as pdf:
-                for page_num, page in enumerate(pdf.pages, 1):
-                    # Find text with "Parts List"
-                    words = page.extract_words()
-                    parts_list_positions = []
-                    
-                    for word in words:
-                        if "PARTS LIST" in word['text'].upper():
-                            parts_list_positions.append({
-                                'x0': word['x0'],
-                                'top': word['top'],
-                                'x1': word['x1'],
-                                'bottom': word['bottom']
-                            })
-                    
-                    if not parts_list_positions:
-                        continue
-                    
-                    # Find tables near "Parts List" text
-                    tables = page.find_tables()
-                    for table_obj in tables:
-                        if self._is_table_near_parts_list(table_obj.bbox, parts_list_positions):
-                            # Process this table with higher priority
-                            table_data = table_obj.extract()
-                            if table_data and len(table_data) > 1:
-                                df = self._process_table_data(table_data, page_num, 1)
-                                if df is not None and len(df) >= 1:
-                                    score = score_table(df)
-                                    bbox = tuple(table_obj.bbox) if table_obj.bbox else None
-                                    results.append(BOMTable("Parts List Table", page_num, score, df, bbox))
-                                    logger.info(f"Found Parts List table on page {page_num}: {len(df)} rows")
-        except Exception as ex:
-            logger.warning(f"Parts List detection failed: {ex}")
-        return results
-    
-    def _is_table_near_parts_list(self, table_bbox, parts_list_positions):
-        """Check if table is near a 'Parts List' text"""
-        if not table_bbox or not parts_list_positions:
-            return False
-        
-        table_x0, table_top, table_x1, table_bottom = table_bbox
-        
-        for pl_pos in parts_list_positions:
-            # Check if table is within 200 points below "Parts List"
-            if (table_top >= pl_pos['bottom'] and 
-                table_top <= pl_pos['bottom'] + 200 and
-                abs((table_x0 + table_x1)/2 - (pl_pos['x0'] + pl_pos['x1'])/2) < 200):
-                return True
-            
-            # Or if "Parts List" is within the table area
-            if (pl_pos['top'] >= table_top and pl_pos['bottom'] <= table_bottom):
-                return True
-        
-        return False
-    
-    def _try_camelot(self, pdf_file):
-        results=[]
-        try:
-            tables=camelot.read_pdf(pdf_file,pages="all",flavor="stream")
-            logger.info(f"Camelot stream found {len(tables)} tables")
-        except Exception as ex:
-            logger.warning(f"Camelot stream failed: {ex}")
-            try:
-                tables=camelot.read_pdf(pdf_file,pages="all",flavor="lattice")
-                logger.info(f"Camelot lattice found {len(tables)} tables")
-            except Exception as ex2:
-                logger.warning(f"Camelot lattice failed: {ex2}")
-                return results
-        
-        for i,table in enumerate(tables):
-            df=table.df.copy()
-            if len(df)<1: continue
-            
-            # Find the row with the most BOM keywords - that's likely the header
-            from core.bom_detector import BOM_KEYWORDS
-            from core.bom_detector import is_valid_column
-            
-            best_header_idx = 0
-            best_keyword_count = 0
-            
-            for row_idx in range(len(df)):
-                keyword_count = 0
-                for cell in df.iloc[row_idx]:
-                    if cell:
-                        cell_upper = str(cell).upper()
-                        for kw in BOM_KEYWORDS:
-                            if kw in cell_upper:
-                                keyword_count += 1
-                if keyword_count > best_keyword_count:
-                    best_keyword_count = keyword_count
-                    best_header_idx = row_idx
-            
-            # Skip tables with no BOM keywords in headers
-            if best_keyword_count < 3:
-                continue
-            
-            # Use the best header row
-            headers = df.iloc[best_header_idx]
-            # Get data rows (excluding header row)
-            data_rows = [row for idx, row in df.iterrows() if idx != best_header_idx]
-            
-            # If header is at the bottom, reverse the data rows
-            if best_header_idx == len(df) - 1:
-                data_rows = data_rows[::-1]
-            
-            df = pd.DataFrame(data_rows, columns=headers)
-            
-            # Filter columns: only keep columns with valid BOM headers
-            valid_cols = [col for col in df.columns if is_valid_column(col)]
-            if len(valid_cols) >= 2:
-                df = df[valid_cols]
-            
-            if len(df) < 1:
-                continue
-                
-            score = score_table(df)
-            bbox = None
-            
-            # Get bounding box from camelot table
-            if hasattr(table, '_bbox') and table._bbox:
-                bbox = tuple(table._bbox)
-            elif hasattr(table, 'bbox') and table.bbox:
-                bbox = tuple(table.bbox)
-            
-            results.append(BOMTable(f"Table {i+1}", table.page, score, df, bbox))
-            logger.info(f"Table {i+1}: {len(df)} rows, score={score}")
-        return results
-    
-    def _try_pdfplumber(self, pdf_file):
-        results=[]
-        try:
-            with pdfplumber.open(pdf_file) as pdf:
-                table_counter = 1
-                for page_num, page in enumerate(pdf.pages, 1):
-                    tables = page.find_tables()
-                    if tables:
-                        for i, table_obj in enumerate(tables):
-                            table_data = table_obj.extract()
-                            if table_data and len(table_data) > 0:
-                                df = self._process_table_data(table_data, page_num, table_counter)
-                                if df is not None and len(df) >= 1:
-                                    score = score_table(df)
-                                    if score >= MIN_BOM_SCORE:
-                                        bbox = tuple(table_obj.bbox) if table_obj.bbox else None
-                                        results.append(BOMTable(f"Table {table_counter}", page_num, score, df, bbox))
-                                        table_counter += 1
-        except Exception as ex:
-            pass
-        return results
-    
-    def _process_table_data(self, table_data, page_num, table_counter):
-        """Process table data with multi-row header detection and validation"""
-        from core.bom_detector import BOM_KEYWORDS, is_valid_column, validate_column_data, identify_column_type
-        
-        # Multi-row header detection
-        header_rows = self._find_header_rows(table_data)
-        if not header_rows:
-            return None
-        
-        # Extract headers from the first header row
-        headers = [str(c) for c in table_data[header_rows[0]]]
-        
-        # Get data rows (after all header rows)
-        data_rows = [row for idx, row in enumerate(table_data) if idx >= header_rows[-1] + 1]
-        
-        if not data_rows:
-            return None
-        
-        df = pd.DataFrame(data_rows, columns=headers)
-        
-        # Filter columns with valid BOM headers
-        valid_cols = [col for col in df.columns if is_valid_column(col)]
-        if len(valid_cols) < 2:
-            return None
-        
-        # Validate column data
-        validated_cols = []
-        for col in valid_cols:
-            values = df[col].dropna().tolist()[:20]  # Check first 20 rows
-            if validate_column_data(col, values):
-                validated_cols.append(col)
-        
-        if len(validated_cols) < 2:
-            return None
-        
-        return df[validated_cols]
-    
-    def _find_header_rows(self, table_data):
-        """Find one or more header rows by analyzing keyword density"""
-        from core.bom_detector import BOM_KEYWORDS
-        
-        # Check first 3 rows for headers
-        max_rows_to_check = min(3, len(table_data) - 1)
-        
-        for num_header_rows in range(1, max_rows_to_check + 1):
-            # Calculate total keyword count for these rows
-            total_keywords = 0
-            for row_idx in range(num_header_rows):
-                for cell in table_data[row_idx]:
-                    if cell:
-                        cell_upper = str(cell).upper()
-                        for kw in BOM_KEYWORDS:
-                            if kw in cell_upper:
-                                total_keywords += 1
-            
-            # If we found keywords and this looks reasonable
-            if total_keywords >= 3:
-                return list(range(num_header_rows))
-        
-        # Default: first row as header
-        return [0]
-    
-    def _try_ocr(self, pdf_file):
-        """Use OCR to extract text from scanned PDFs
-        
-        Alternative methods if Tesseract is not available:
-        1. Try PyMuPDF's built-in text extraction first
-        2. Fall back to Tesseract if available
-        """
-        results = []
-        try:
-            logger.info("Attempting OCR extraction...")
-            import fitz  # PyMuPDF
-            
-            doc = fitz.open(pdf_file)
-            
-            # First, try PyMuPDF's built-in text extraction
-            # This works for PDFs that have embedded text
-            all_text = ""
-            for page in doc:
-                text = page.get_text()
-                if text.strip():
-                    all_text += text + "\n"
-            
-            # If PyMuPDF found text, use it
-            if all_text.strip():
-                logger.info("PyMuPDF found embedded text, using that instead of OCR")
-                doc.close()
-                return self._parse_text_for_tables(all_text, pdf_file)
-            
-            doc.close()
-            
-            # Try Tesseract OCR
-            try:
-                import pytesseract
-                from PIL import Image
-                
-                doc = fitz.open(pdf_file)
-                
-                table_counter = 1
-                for page_num, page in enumerate(doc, 1):
-                    mat = fitz.Matrix(3, 3)  # 3x zoom for better OCR
-                    pix = page.get_pixmap(matrix=mat)
-                    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    
-                    custom_config = '--oem 3 --psm 6'
-                    text = pytesseract.image_to_string(img, config=custom_config)
-                    
-                    lines = [l.strip() for l in text.split('\n') if l.strip()]
-                    if len(lines) < 2:
-                        continue
-                    
-                    results.extend(self._extract_table_from_lines(lines, page_num, table_counter))
-                    table_counter += len([r for r in results if r.page_number == page_num])
-                
-                doc.close()
-                    
-            except Exception as tess_ex:
-                logger.warning(f"Tesseract OCR failed: {tess_ex}")
-                logger.warning("Install Tesseract for OCR: https://github.com/UB-Mannheim/tesseract/wiki")
-                
-        except Exception as ex:
-            logger.warning(f"OCR failed: {ex}")
+    def scan_pdf(self, pdf_file: str) -> list[BOMTable]:
+        candidates: list[BOMTable] = []
+        lattice = self._try_camelot(pdf_file, "lattice")
+        candidates.extend(lattice)
+        stream = self._try_camelot(pdf_file, "stream")
+        candidates.extend(stream)
+        plumber = self._try_pdfplumber(pdf_file)
+        candidates.extend(plumber)
+
+        candidates = self._deduplicate_candidates(candidates)
+        merged = self._merge_continuations(candidates)
+        candidates = merged + [table for table in candidates if not getattr(table, "_merged", False)]
+
+        results = sorted(candidates, key=lambda table: table.score, reverse=True)
+        self._log_score_summary(results)
         return results
 
-    def _parse_text_for_tables(self, text, pdf_file):
-        """Parse text extracted by PyMuPDF into tables"""
-        from core.bom_detector import BOM_KEYWORDS, is_valid_column
-        from models.bom_table import BOMTable
-        
-        results = []
-        lines = [l.strip() for l in text.split('\n') if l.strip()]
-        if len(lines) < 2:
+    def _try_camelot(self, pdf_file: str, flavor: str) -> list[BOMTable]:
+        results: list[BOMTable] = []
+        try:
+            tables = camelot.read_pdf(pdf_file, pages="all", flavor=flavor)
+            logger.info("Camelot %s found %d tables", flavor, len(tables))
+        except Exception as exc:
+            logger.warning("Camelot %s failed: %s", flavor, exc)
             return results
-            
-        # Find header line
-        best_header_idx = 0
-        best_keyword_count = 0
-        
-        for line_idx, line in enumerate(lines):
-            keyword_count = 0
-            words = line.split()
-            for word in words:
-                word_upper = word.upper()
-                for kw in BOM_KEYWORDS:
-                    if kw in word_upper:
-                        keyword_count += 1
-            if keyword_count > best_keyword_count:
-                best_keyword_count = keyword_count
-                best_header_idx = line_idx
-        
-        if best_keyword_count < 3:
-            return results
-            
-        headers = lines[best_header_idx].split()
-        if len(headers) < 2:
-            return results
-            
-        valid_header_indices = [i for i, h in enumerate(headers) if is_valid_column(h)]
-        if len(valid_header_indices) < 2:
-            return results
-            
-        headers = [headers[i] for i in valid_header_indices]
-        
-        data = []
-        for line_idx, line in enumerate(lines):
-            if line_idx == best_header_idx:
+
+        for index, table in enumerate(tables, 1):
+            raw = table.df.copy()
+            df = self._process_camelot_table(raw)
+            if df is None or df.empty:
                 continue
-            parts = line.split()
-            if len(parts) >= len(headers):
-                filtered_parts = [parts[i] if i < len(parts) else '' for i in valid_header_indices]
-                if len(filtered_parts) == len(headers):
-                    data.append(filtered_parts)
-        
-        if len(data) < 1:
-            return results
-            
-        df = pd.DataFrame(data, columns=headers)
-        score = score_table(df)
-        
-        # Create a simple bbox (full page)
-        bbox = (0, 0, 100, 100)
-        results.append(BOMTable("Table 1", 1, score, df, bbox))
-        
+
+            bbox = getattr(table, "_bbox", None) or getattr(table, "bbox", None)
+            bbox = tuple(float(value) for value in bbox) if bbox else None
+            page_number = int(table.page)
+            title_text = self._extract_text_near_table(pdf_file, page_number, bbox, flavor)
+            continuation = self._is_continuation(title_text, df)
+            grid_detected = getattr(table, "flavor", flavor) == "lattice"
+            score, signals = score_table(
+                df,
+                bbox=bbox,
+                title_text=title_text,
+                grid_detected=grid_detected,
+                continuation=continuation,
+            )
+            results.append(
+                BOMTable(
+                    title=f"Camelot {flavor.title()} Table {index}",
+                    page_number=page_number,
+                    score=score,
+                    dataframe=df,
+                    bbox=bbox,
+                    signals=signals,
+                    bbox_origin="bottom-left",
+                    continuation=continuation,
+                )
+            )
         return results
-    
-    def _extract_table_from_lines(self, lines, page_num, table_counter):
-        """Extract table from OCR lines"""
-        from core.bom_detector import BOM_KEYWORDS, is_valid_column
-        from models.bom_table import BOMTable
-        
-        results = []
-        
-        # Find header line
-        best_header_idx = 0
-        best_keyword_count = 0
-        
-        for line_idx, line in enumerate(lines):
-            keyword_count = 0
-            words = line.split()
-            for word in words:
-                word_upper = word.upper()
-                for kw in BOM_KEYWORDS:
-                    if kw in word_upper:
-                        keyword_count += 1
-            if keyword_count > best_keyword_count:
-                best_keyword_count = keyword_count
-                best_header_idx = line_idx
-        
-        if best_keyword_count < 3:
-            return results
-            
-        headers = lines[best_header_idx].split()
-        if len(headers) < 2:
-            return results
-            
-        valid_header_indices = [i for i, h in enumerate(headers) if is_valid_column(h)]
-        if len(valid_header_indices) < 2:
-            return results
-            
-        headers = [headers[i] for i in valid_header_indices]
-        
-        data = []
-        for line_idx, line in enumerate(lines):
-            if line_idx == best_header_idx:
+
+    def _try_pdfplumber(self, pdf_file: str) -> list[BOMTable]:
+        results: list[BOMTable] = []
+        try:
+            with pdfplumber.open(pdf_file) as pdf:
+                table_counter = 1
+                for page_number, page in enumerate(pdf.pages, 1):
+                    for table_obj in page.find_tables():
+                        table_data = table_obj.extract()
+                        df = self._process_table_data(table_data)
+                        if df is None or df.empty:
+                            continue
+
+                        bbox = tuple(float(value) for value in table_obj.bbox) if table_obj.bbox else None
+                        title_text = self._text_above_bbox(page, bbox)
+                        continuation = self._is_continuation(title_text, df)
+                        score, signals = score_table(
+                            df,
+                            bbox=bbox,
+                            title_text=title_text,
+                            grid_detected=True,
+                            continuation=continuation,
+                        )
+                        results.append(
+                            BOMTable(
+                                title=f"PDFPlumber Table {table_counter}",
+                                page_number=page_number,
+                                score=score,
+                                dataframe=df,
+                                bbox=bbox,
+                                signals=signals,
+                                bbox_origin="top-left",
+                                continuation=continuation,
+                            )
+                        )
+                        table_counter += 1
+        except Exception as exc:
+            logger.warning("PDFPlumber failed: %s", exc)
+        return results
+
+    def _process_camelot_table(self, raw: pd.DataFrame) -> pd.DataFrame | None:
+        if raw is None or raw.empty or len(raw.columns) < 2:
+            return None
+        header_index = self._find_header_row(raw.values.tolist())
+        if header_index is None:
+            return None
+
+        headers = [str(value).strip() for value in raw.iloc[header_index].tolist()]
+        data = raw.iloc[header_index + 1:].copy()
+        data.columns = headers
+        df = normalize_headers(data)
+        df = df.dropna(how="all")
+        df = df.loc[:, df.columns.astype(str).str.strip() != ""]
+        df = df.loc[:, df.columns.astype(str).str.upper() != "NONE"]
+        df = df.loc[:, df.columns.astype(str).str.upper() != "NAN"]
+        return df if len(df.columns) >= 2 and len(df) >= 1 else None
+
+    def _process_table_data(self, table_data) -> pd.DataFrame | None:
+        if not table_data or len(table_data) < 2 or len(table_data[0]) < 2:
+            return None
+
+        header_index = self._find_header_row(table_data)
+        if header_index is None:
+            return None
+
+        headers = [str(value).strip() if value is not None else "" for value in table_data[header_index]]
+        data = table_data[header_index + 1:]
+        if not data:
+            return None
+
+        width = len(headers)
+        padded = [list(row[:width]) + [""] * max(0, width - len(row)) for row in data]
+        df = pd.DataFrame(padded, columns=headers)
+        df = normalize_headers(df)
+        df = df.dropna(how="all")
+        df = df.loc[:, df.columns.astype(str).str.strip() != ""]
+        return df if len(df.columns) >= 2 and len(df) >= 1 else None
+
+    def _find_header_row(self, table_data) -> int | None:
+        strong_headers = (
+            "FIND NO",
+            "PART NUMBER",
+            "PART OR IDENTIFYING NUMBER",
+            "NOMENCLATURE OR DESCRIPTION",
+            "DESCRIPTION",
+            "QTY",
+            "MATERIAL INFORMATION",
+            "NOTES",
+        )
+        for row_index, row in enumerate(table_data[:5]):
+            text = " ".join(str(value).upper() for value in row if value is not None)
+            matches = sum(1 for header in strong_headers if header in text)
+            if matches >= 2:
+                return row_index
+
+        for row_index, row in enumerate(table_data[:3]):
+            text = " ".join(str(value).upper() for value in row if value is not None)
+            if "PART" in text and ("DESCRIPTION" in text or "NOMENCLATURE" in text):
+                return row_index
+        return None
+
+    def _extract_text_near_table(
+        self, pdf_file: str, page_number: int, bbox, flavor: str
+    ) -> str:
+        if not bbox:
+            return ""
+        try:
+            with pdfplumber.open(pdf_file) as pdf:
+                if 1 <= page_number <= len(pdf.pages):
+                    page = pdf.pages[page_number - 1]
+                    x1, y1, x2, y2 = bbox
+                    top = max(0, page.height - max(y1, y2) - 120)
+                    bottom = min(page.height, page.height - min(y1, y2))
+                    region = page.crop(
+                        (min(x1, x2) - 50, top, max(x1, x2) + 50, bottom)
+                    )
+                    return region.extract_text() or ""
+        except Exception as exc:
+            logger.warning("Could not read text near Camelot table: %s", exc)
+        return ""
+
+    def _text_above_bbox(self, page, bbox) -> str:
+        if not bbox:
+            return page.extract_text() or ""
+        x1, y1, x2, y2 = bbox
+        page_height = page.height
+        if y1 > y2:
+            top = max(0, y2 - 120)
+            bottom = y1
+        else:
+            top = max(0, y1 - 120)
+            bottom = y2
+        region = page.crop((min(x1, x2) - 50, top, max(x1, x2) + 50, bottom))
+        return region.extract_text() or ""
+
+    def _is_continuation(self, title_text: str, df: pd.DataFrame) -> bool:
+        text = f"{title_text} {' '.join(str(column) for column in df.columns)}".upper()
+        return "CONTINUED" in text or "CONTINUATION" in text
+
+    def _deduplicate_candidates(self, candidates: list[BOMTable]) -> list[BOMTable]:
+        unique: list[BOMTable] = []
+        for candidate in candidates:
+            layout = continuation_layout(candidate.dataframe)
+            duplicate = next(
+                (
+                    existing
+                    for existing in unique
+                    if existing.page_number == candidate.page_number
+                    and continuation_layout(existing.dataframe) == layout
+                    and existing.dataframe.equals(candidate.dataframe)
+                ),
+                None,
+            )
+            if not duplicate:
+                unique.append(candidate)
+        return unique
+
+    def _merge_continuations(
+        self, candidates: list[BOMTable]
+    ) -> list[BOMTable]:
+        merged_results: list[BOMTable] = []
+        remaining = list(candidates)
+        candidates_by_layout: dict[tuple[str, ...], list[BOMTable]] = {}
+        for candidate in remaining:
+            candidates_by_layout.setdefault(continuation_layout(candidate.dataframe), []).append(candidate)
+
+        for layout, group in candidates_by_layout.items():
+            if len(group) < 2:
                 continue
-            parts = line.split()
-            if len(parts) >= len(headers):
-                filtered_parts = [parts[i] if i < len(parts) else '' for i in valid_header_indices]
-                if len(filtered_parts) == len(headers):
-                    data.append(filtered_parts)
-        
-        if best_header_idx == len(lines) - 1:
-            data = data[::-1]
-        
-        if len(data) < 1:
-            return results
-            
-        df = pd.DataFrame(data, columns=headers)
-        score = score_table(df)
-        results.append(BOMTable(f"Table {table_counter}", page_num, score, df))
-        
-        return results
+            ordered = sorted(group, key=lambda table: table.page_number)
+            first = ordered[0]
+            continuation = first._merged if hasattr(first, "_merged") else False
+            adjacent = []
+            for table in ordered:
+                if not adjacent:
+                    adjacent.append(table)
+                elif table.page_number <= adjacent[-1].page_number + 1:
+                    adjacent.append(table)
+
+            if len(adjacent) < 2:
+                continue
+
+            dataframes = [table.dataframe.reset_index(drop=True) for table in adjacent]
+            combined = pd.concat(dataframes, ignore_index=True)
+            combined = normalize_headers(remove_duplicate_rows(combined))
+            all_bbox = [table.bbox for table in adjacent if table.bbox]
+            bbox = all_bbox[0] if all_bbox else None
+            score, signals = score_table(
+                combined,
+                bbox=bbox,
+                title_text="PARTS LIST CONTINUED",
+                grid_detected=any("GRID DETECTED" in (table.signals or []) for table in adjacent),
+                continuation=True,
+            )
+            merged_results.append(
+                BOMTable(
+                    title="Combined Parts List",
+                    page_number=adjacent[0].page_number,
+                    score=score,
+                    dataframe=combined,
+                    bbox=bbox,
+                    signals=signals,
+                    bbox_origin=adjacent[0].bbox_origin,
+                    continuation=True,
+                )
+            )
+            for table in adjacent:
+                setattr(table, "_merged", True)
+
+        return merged_results
+
+    def _log_score_summary(self, tables: Iterable[BOMTable]) -> None:
+        logger.warning("TABLE SCORE SUMMARY")
+        for index, table in enumerate(tables, 1):
+            logger.warning(
+                "Table %d\nPage: %d\nRows: %d\nColumns: %d\nScore: %.0f\nSignals:\n    %s\n--------------------------------",
+                index,
+                table.page_number,
+                len(table.dataframe),
+                len(table.dataframe.columns),
+                table.score,
+                "\n    ".join(table.signals or ["No strong signals"]),
+            )
