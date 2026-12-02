@@ -19,17 +19,6 @@ logger = logging.getLogger(__name__)
 
 
 class PDFScanner:
-<<<<<<< HEAD
-    def scan_pdf(self, pdf_file: str) -> list[BOMTable]:
-        candidates: list[BOMTable] = []
-        lattice = self._try_camelot(pdf_file, "lattice")
-        candidates.extend(lattice)
-        stream = self._try_camelot(pdf_file, "stream")
-        candidates.extend(stream)
-        plumber = self._try_pdfplumber(pdf_file)
-        candidates.extend(plumber)
-
-=======
     def scan_pdf(self, pdf_file: str, progress_callback=None) -> list[BOMTable]:
         candidates: list[BOMTable] = []
         
@@ -54,17 +43,13 @@ class PDFScanner:
         # Stage 4: Deduplication and merging
         if progress_callback:
             progress_callback(70, "Merging continuation tables...")
->>>>>>> c23bb47 (Poolside Fixes)
         candidates = self._deduplicate_candidates(candidates)
         merged = self._merge_continuations(candidates)
         candidates = merged + [table for table in candidates if not getattr(table, "_merged", False)]
 
-<<<<<<< HEAD
-=======
         # Stage 5: Final sorting and logging
         if progress_callback:
             progress_callback(90, "Scoring and ranking tables...")
->>>>>>> c23bb47 (Poolside Fixes)
         results = sorted(candidates, key=lambda table: table.score, reverse=True)
         self._log_score_summary(results)
         return results
@@ -84,11 +69,6 @@ class PDFScanner:
             if df is None or df.empty:
                 continue
 
-<<<<<<< HEAD
-            bbox = getattr(table, "_bbox", None) or getattr(table, "bbox", None)
-            bbox = tuple(float(value) for value in bbox) if bbox else None
-            page_number = int(table.page)
-=======
             # Camelot bbox format: (x1, y1, x2, y2) - top-left origin
             # y=0 is at top, x increases rightward
             camelot_bbox = getattr(table, "_bbox", None) or getattr(table, "bbox", None)
@@ -100,7 +80,6 @@ class PDFScanner:
             else:
                 bbox = None
             
->>>>>>> c23bb47 (Poolside Fixes)
             title_text = self._extract_text_near_table(pdf_file, page_number, bbox, flavor)
             continuation = self._is_continuation(title_text, df)
             grid_detected = getattr(table, "flavor", flavor) == "lattice"
@@ -119,11 +98,7 @@ class PDFScanner:
                     dataframe=df,
                     bbox=bbox,
                     signals=signals,
-<<<<<<< HEAD
-                    bbox_origin="bottom-left",
-=======
                     bbox_origin="top-left",
->>>>>>> c23bb47 (Poolside Fixes)
                     continuation=continuation,
                 )
             )
@@ -238,14 +213,6 @@ class PDFScanner:
             with pdfplumber.open(pdf_file) as pdf:
                 if 1 <= page_number <= len(pdf.pages):
                     page = pdf.pages[page_number - 1]
-<<<<<<< HEAD
-                    x1, y1, x2, y2 = bbox
-                    top = max(0, page.height - max(y1, y2) - 120)
-                    bottom = min(page.height, page.height - min(y1, y2))
-                    region = page.crop(
-                        (min(x1, x2) - 50, top, max(x1, x2) + 50, bottom)
-                    )
-=======
                     page_width = page.width
                     page_height = page.height
                     
@@ -272,7 +239,6 @@ class PDFScanner:
                     crop_left = max(0, x1 - 50)
                     crop_right = min(page_width, x2 + 50)
                     region = page.crop((crop_left, crop_top, crop_right, crop_bottom))
->>>>>>> c23bb47 (Poolside Fixes)
                     return region.extract_text() or ""
         except Exception as exc:
             logger.warning("Could not read text near Camelot table: %s", exc)
@@ -283,15 +249,6 @@ class PDFScanner:
             return page.extract_text() or ""
         x1, y1, x2, y2 = bbox
         page_height = page.height
-<<<<<<< HEAD
-        if y1 > y2:
-            top = max(0, y2 - 120)
-            bottom = y1
-        else:
-            top = max(0, y1 - 120)
-            bottom = y2
-        region = page.crop((min(x1, x2) - 50, top, max(x1, x2) + 50, bottom))
-=======
         page_width = page.width
         # In pdfplumber, y=0 is at the bottom, y increases upward
         # The table's top edge is max(y1, y2)
@@ -302,7 +259,6 @@ class PDFScanner:
         left = max(0, min(x1, x2) - 50)
         right = min(page_width, max(x1, x2) + 50)
         region = page.crop((left, top, right, bottom))
->>>>>>> c23bb47 (Poolside Fixes)
         return region.extract_text() or ""
 
     def _is_continuation(self, title_text: str, df: pd.DataFrame) -> bool:
