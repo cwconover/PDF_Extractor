@@ -47,12 +47,30 @@ class MainWindow(ctk.CTk):
         ctk.CTkButton(button_frame, text='Scan PDF', command=self.scan_pdf).pack(side='left', padx=5)
         ctk.CTkButton(button_frame, text='Export', command=self.export, fg_color="green").pack(side='left', padx=5)
         
+<<<<<<< HEAD
         # Status bar
         self.status_label = ctk.CTkLabel(self, text="Ready", text_color="gray")
         self.status_label.pack(pady=5)
         
         # Progress indicator for scanning
         self.progress_label = ctk.CTkLabel(self, text="", text_color="blue")
+=======
+        # Status bar (centered)
+        self.status_label = ctk.CTkLabel(self, text="Ready", text_color="gray")
+        self.status_label.pack(pady=2)
+        
+        # Progress bar frame (centered)
+        progress_frame = ctk.CTkFrame(self)
+        progress_frame.pack(pady=2)
+        
+        self.progress_bar = ctk.CTkProgressBar(progress_frame, width=400)
+        self.progress_bar.pack(side='left')
+        self.progress_bar.set(0)
+        self.progress_bar.pack_forget()  # Hidden initially
+        
+        # Progress indicator for scanning (centered, white text)
+        self.progress_label = ctk.CTkLabel(self, text="", text_color="white")
+>>>>>>> c23bb47 (Poolside Fixes)
         self.progress_label.pack(pady=2)
         
         # Main content area - horizontal layout with resizable panels
@@ -64,6 +82,7 @@ class MainWindow(ctk.CTk):
         paned = PanedWindow(main_frame, orient='horizontal', sashrelief='raised', sashwidth=4)
         paned.pack(fill='both', expand=True, padx=2, pady=2)
         
+<<<<<<< HEAD
         # Left panel - table selection with checkboxes
         left_panel = ctk.CTkFrame(paned, width=180)
         paned.add(left_panel)
@@ -72,6 +91,35 @@ class MainWindow(ctk.CTk):
         self.table_frame = ctk.CTkScrollableFrame(left_panel)
         self.table_frame.pack(fill='both', expand=True, padx=5, pady=5)
         
+=======
+        # Left panel - table selection with checkboxes (vertical paned window)
+        left_paned = PanedWindow(paned, orient='vertical', sashrelief='raised', sashwidth=4)
+        paned.add(left_paned)
+        
+        # Tables section
+        tables_panel = ctk.CTkFrame(left_paned, width=180)
+        left_paned.add(tables_panel)
+        
+        ctk.CTkLabel(tables_panel, text="Tables:", font=ctk.CTkFont(weight="bold")).pack(anchor='w', padx=5, pady=2)
+        self.table_frame = ctk.CTkScrollableFrame(tables_panel)
+        self.table_frame.pack(fill='both', expand=True, padx=5, pady=5)
+        
+        self.table_info_label = ctk.CTkLabel(
+            tables_panel,
+            text="Page: -\nRows: -\nColumns: -\nScore: -",
+            justify="left",
+        )
+        self.table_info_label.pack(anchor='w', padx=5, pady=8)
+        
+        # Debug log section (left side, below tables)
+        debug_frame = ctk.CTkFrame(left_paned, height=200)
+        left_paned.add(debug_frame)
+        
+        ctk.CTkLabel(debug_frame, text="Debug Log:", font=ctk.CTkFont(weight="bold")).pack(anchor='w', padx=5, pady=2)
+        self.debug_box = ctk.CTkTextbox(debug_frame, font=("Courier", 10))
+        self.debug_box.pack(fill='both', expand=True, padx=5, pady=5)
+        
+>>>>>>> c23bb47 (Poolside Fixes)
         # Middle panel - column selection with checkboxes
         mid_panel = ctk.CTkFrame(paned, width=150)
         paned.add(mid_panel)
@@ -84,7 +132,11 @@ class MainWindow(ctk.CTk):
         right_paned = PanedWindow(paned, orient='vertical', sashrelief='raised', sashwidth=4)
         paned.add(right_paned)
         
+<<<<<<< HEAD
         # Preview section (smaller, fixed height)
+=======
+        # Preview section
+>>>>>>> c23bb47 (Poolside Fixes)
         preview_frame = ctk.CTkFrame(right_paned, height=250)
         right_paned.add(preview_frame)
         
@@ -102,12 +154,15 @@ class MainWindow(ctk.CTk):
         right_paned.add(page_preview_frame)
         
         ctk.CTkLabel(page_preview_frame, text="PDF Preview:", font=ctk.CTkFont(weight="bold")).pack(anchor='w', padx=5, pady=2)
+<<<<<<< HEAD
         self.table_info_label = ctk.CTkLabel(
             left_panel,
             text="Page: -\nRows: -\nColumns: -\nScore: -",
             justify="left",
         )
         self.table_info_label.pack(anchor='w', padx=5, pady=8)
+=======
+>>>>>>> c23bb47 (Poolside Fixes)
         
         # Store reference for dimension calculation
         self.page_preview_canvas = page_preview_frame
@@ -138,6 +193,7 @@ class MainWindow(ctk.CTk):
         
         # Bind canvas resize to update page preview
         self.canvas.bind('<Configure>', self.on_canvas_configure)
+<<<<<<< HEAD
         
         # Debug log section (at bottom of main window)
         debug_frame = ctk.CTkFrame(self, height=200)
@@ -146,6 +202,8 @@ class MainWindow(ctk.CTk):
         ctk.CTkLabel(debug_frame, text="Debug Log:", font=ctk.CTkFont(weight="bold")).pack(anchor='w', padx=5, pady=2)
         self.debug_box = ctk.CTkTextbox(debug_frame, font=("Courier", 10))
         self.debug_box.pack(fill='both', expand=True, padx=5, pady=5)
+=======
+>>>>>>> c23bb47 (Poolside Fixes)
     
     def setup_logging(self):
         """Redirect Python logging to GUI debug box"""
@@ -163,6 +221,7 @@ class MainWindow(ctk.CTk):
         if not f:return
         self.current_pdf_path = f  # Store for page preview
         self.status_label.configure(text="Scanning...")
+<<<<<<< HEAD
         self.progress_label.configure(text="Scanning PDF...")
         self.update_idletasks()
         
@@ -170,11 +229,30 @@ class MainWindow(ctk.CTk):
             try:
                 # Automatic detection: Try all methods
                 tables = self.scanner.scan_pdf(f)
+=======
+        self.progress_bar.pack()  # Show progress bar
+        self.progress_bar.set(0)
+        self.update_idletasks()
+        
+        def update_progress(value, status=""):
+            self.progress_bar.set(value / 100)
+            if status:
+                self.progress_label.configure(text=status)
+            self.update_idletasks()
+        
+        def do_scan():
+            try:
+                tables = self.scanner.scan_pdf(f, progress_callback=update_progress)
+>>>>>>> c23bb47 (Poolside Fixes)
                 self.after(0, lambda: self.on_scan_complete(tables))
             except Exception as e:
                 self.after(0, lambda: self.status_label.configure(text=f"Error: {e}"))
                 self.after(0, lambda: self.log(f"Error: {e}"))
+<<<<<<< HEAD
                 self.after(0, lambda: self.progress_label.configure(text=""))
+=======
+                self.after(0, lambda: self.progress_bar.pack_forget())
+>>>>>>> c23bb47 (Poolside Fixes)
         
         threading.Thread(target=do_scan, daemon=True).start()
     
@@ -206,8 +284,15 @@ class MainWindow(ctk.CTk):
             self.update_idletasks()
             self.update_page_preview()
             self.progress_label.configure(text="")
+<<<<<<< HEAD
         else:
             self.progress_label.configure(text="No tables found")
+=======
+            self.progress_bar.pack_forget()  # Hide progress bar
+        else:
+            self.progress_label.configure(text="No tables found")
+            self.progress_bar.pack_forget()  # Hide progress bar
+>>>>>>> c23bb47 (Poolside Fixes)
     
     def on_table_checkbox_change(self, idx):
         """Handle table selection via checkbox"""
