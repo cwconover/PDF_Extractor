@@ -38,6 +38,8 @@ class MainWindow(ctk.CTk):
         self.table_vars = []  # Store BooleanVars for tables
         self.column_vars = {}  # Store BooleanVars for columns
         self.current_pdf_path = None
+        self.manual_scan_bbox = None
+        self.manual_scan_page = None
         
         # OCR status
         self.ocr_available = self._check_ocr_availability()
@@ -310,6 +312,8 @@ class MainWindow(ctk.CTk):
         f=filedialog.askopenfilename(filetypes=[('PDF Files','*.pdf')])
         if not f:return
         self.current_pdf_path = f  # Store for page preview
+        self.manual_scan_bbox = None
+        self.manual_scan_page = None
         
         # Reset drawing mode (safely)
         self.drawing_mode = False
@@ -445,18 +449,25 @@ class MainWindow(ctk.CTk):
     
     def update_page_preview(self):
         """Update the page preview canvas with the selected table highlighted"""
-        if not self.tables:
+        if not self.tables and not self.manual_scan_bbox:
             return
-        idx = self.selected_table_idx if hasattr(self, 'selected_table_idx') else 0
-        if idx >= len(self.tables):
-            idx = 0
-        table = self.tables[idx]
+        table = None
+        if self.tables:
+            idx = self.selected_table_idx if hasattr(self, 'selected_table_idx') else 0
+            if idx >= len(self.tables):
+                idx = 0
+            table = self.tables[idx]
         
         try:
             if not self.current_pdf_path:
                 return
             doc = fitz.open(self.current_pdf_path)
-            page_num = table.page_number - 1
+            page_number = (
+                self.manual_scan_page
+                if self.manual_scan_bbox and self.manual_scan_page
+                else table.page_number
+            )
+            page_num = page_number - 1
             if not 0 <= page_num < len(doc):
                 doc.close()
                 return
@@ -492,44 +503,51 @@ class MainWindow(ctk.CTk):
             self.canvas.config(scrollregion=(0, 0, new_width, new_height))
             self.canvas.create_image(new_width//2, new_height//2, anchor='center', image=self.tk_img)
             
-            bbox = getattr(table, "bbox", None)
-            if bbox and len(bbox) == 4:
+            if self.manual_scan_bbox and self.manual_scan_page == page_number:
+                x1, y1, x2, y2 = self.manual_scan_bbox
+                py1 = page_height_points - max(y1, y2)
+                py2 = page_height_points - min(y1, y2)
+                label = "MANUAL SCAN AREA"
+            else:
+                bbox = getattr(table, "bbox", None) if table else None
+                if not bbox or len(bbox) != 4:
+                    return
                 x1, y1, x2, y2 = (float(value) for value in bbox)
-                scale_x = new_width / page_width_points
-                scale_y = new_height / page_height_points
-
                 if getattr(table, "bbox_origin", "top-left") == "bottom-left":
                     py1 = page_height_points - max(y1, y2)
                     py2 = page_height_points - min(y1, y2)
                 else:
                     py1 = y1
                     py2 = y2
+                label = "PARTS LIST DETECTED"
 
-                rx1 = max(0, min(new_width, min(x1, x2) * scale_x))
-                rx2 = max(0, min(new_width, max(x1, x2) * scale_x))
-                ry1 = max(0, min(new_height, min(py1, py2) * scale_y))
-                ry2 = max(0, min(new_height, max(py1, py2) * scale_y))
+            scale_x = new_width / page_width_points
+            scale_y = new_height / page_height_points
+            rx1 = max(0, min(new_width, min(x1, x2) * scale_x))
+            rx2 = max(0, min(new_width, max(x1, x2) * scale_x))
+            ry1 = max(0, min(new_height, min(py1, py2) * scale_y))
+            ry2 = max(0, min(new_height, max(py1, py2) * scale_y))
 
-                self.canvas.create_rectangle(
-                    rx1, ry1, rx2, ry2,
-                    outline="red",
-                    width=4,
-                    fill="#ff0000",
-                    stipple="gray25",
-                )
-                label_y = max(0, ry1 - 22)
-                self.canvas.create_rectangle(
-                    rx1, label_y, rx1 + 190, label_y + 22,
-                    fill="red",
-                    outline="red",
-                )
-                self.canvas.create_text(
-                    rx1 + 95,
-                    label_y + 11,
-                    text="PARTS LIST DETECTED",
-                    fill="white",
-                    font=("Arial", 10, "bold"),
-                )
+            self.canvas.create_rectangle(
+                rx1, ry1, rx2, ry2,
+                outline="red",
+                width=4,
+                fill="#ff0000",
+                stipple="gray25",
+            )
+            label_y = max(0, ry1 - 22)
+            self.canvas.create_rectangle(
+                rx1, label_y, rx1 + 190, label_y + 22,
+                fill="red",
+                outline="red",
+            )
+            self.canvas.create_text(
+                rx1 + 95,
+                label_y + 11,
+                text=label,
+                fill="white",
+                font=("Arial", 10, "bold"),
+            )
         except Exception as ex:
             self.log(f"Page preview error: {ex}")
     
@@ -645,6 +663,8 @@ class MainWindow(ctk.CTk):
         
         # Ensure proper ordering (x1 < x2, y1 < y2)
         pdf_bbox = (min(pdf_x1, pdf_x2), min(pdf_y1, pdf_y2), max(pdf_x1, pdf_x2), max(pdf_y1, pdf_y2))
+        self.manual_scan_bbox = pdf_bbox
+        self.manual_scan_page = page_number
         
         self.log(f"Scanning area: Page {page_number}, BBox: {pdf_bbox}")
         
@@ -707,8 +727,15 @@ class MainWindow(ctk.CTk):
             self.progress_label.configure(text="")
             self.progress_bar.pack_forget()
         else:
+            for item in self.preview_tree.get_children():
+                self.preview_tree.delete(item)
+            for widget in self.column_frame.winfo_children():
+                widget.destroy()
+            self.column_vars = {}
+            self.table_info_label.configure(text="No table selected")
             self.progress_label.configure(text="No tables found in selected area")
             self.progress_bar.pack_forget()
+            self.update_page_preview()
 
 
 class ManualScanPopup(ctk.CTkToplevel):
@@ -976,6 +1003,8 @@ class ManualScanPopup(ctk.CTkToplevel):
         pdf_bbox = (min(pdf_x1, pdf_x2), min(pdf_y1, pdf_y2), max(pdf_x1, pdf_x2), max(pdf_y1, pdf_y2))
         
         self.parent.log(f"Manual scan: Page {self.current_page}, BBox: {pdf_bbox}")
+        self.parent.manual_scan_bbox = pdf_bbox
+        self.parent.manual_scan_page = self.current_page
         
         # Close popup
         self.destroy()
